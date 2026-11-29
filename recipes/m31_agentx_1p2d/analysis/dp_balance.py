@@ -259,6 +259,36 @@ def analyze(run, lo_min, hi_min, out):
         }
         S["cost_context_imbalance_share"] = round(float(att.sum() / gmax[sel].sum()), 4)
         S["tokens_per_row"] = dist(q_rows[dec])
+        # Controlled fit on the graph batches MegaMoE takes (>= 8; smaller ones run the bf16 fallback,
+        # a different curve): the graph batch's own cost at a fixed total load and context.
+        selc = sel & (run_bs >= 8)
+        Xc = np.column_stack(
+            [
+                np.ones(selc.sum()),
+                run_bs[selc],
+                bs.sum(0)[selc],
+                ctx.mean(0)[selc] / 1e6,
+                ctx.max(0)[selc] / 1e6,
+            ]
+        )
+        cc, *_ = np.linalg.lstsq(Xc, gmax[selc], rcond=None)
+        r2c = 1 - (gmax[selc] - Xc @ cc).var() / gmax[selc].var()
+        bal_c = np.maximum(bal_bs[selc], 8)
+        S["fit_controlled"] = {
+            "coef_const_runbs_sumbs_ctxmean_ctxmax": [round(float(c), 4) for c in cc],
+            "r2": round(float(r2c), 4),
+            "steps": int(selc.sum()),
+            "cost_graph_batch_share": round(
+                float((cc[1] * (run_bs[selc] - bal_c)).sum() / gmax[selc].sum()), 4
+            ),
+            "cost_context_max_share": round(
+                float(
+                    (cc[4] * (ctx.max(0)[selc] - ctx.mean(0)[selc]) / 1e6).sum()
+                    / gmax[selc].sum()
+                ),
+                4,
+            ),
+        }
         # Engine: scheduler state per rank on a 100 ms grid.
         grid = np.arange(lo, hi, 0.1)
         ec = {r: table(*inst["engine"][r], lo, hi) for r in sorted(inst["engine"])}
@@ -288,6 +318,31 @@ def analyze(run, lo_min, hi_min, out):
             for r in ec
         }
         S["gen_tokens_per_rank"] = {int(r): int(sum(ec[r]["gen_tok"])) for r in ec}
+        # Tokens a scheduled sequence gains per real step (accepted drafts + 1).
+        S["accepted_per_seq_step_per_rank"] = {
+            int(r): round(
+                sum(g_ for g_, re_ in zip(ec[r]["gen_tok"], ec[r]["real"]) if re_)
+                / max(
+                    1,
+                    sum(
+                        s_ for s_, re_ in zip(ec[r]["sched_seqs"], ec[r]["real"]) if re_
+                    ),
+                ),
+                4,
+            )
+            for r in ec
+        }
+        span = hi - lo
+        S["engine_sync_share_of_time_per_rank"] = {
+            int(r): round(sum(x for x in ec[r]["sync_dt"] if x is not None) / span, 4)
+            for r in ec
+        }
+        S["meta_wait_share_overall"] = round(
+            float(np.nansum(meta[:, dec]) * 1e3 / (R * np.nansum(period[dec]))), 4
+        )
+        S["gpu_busy_share_of_period"] = round(
+            float(np.nansum(gmax[dec]) / np.nansum(period[dec])), 4
+        )
         # Requests the engine-core manager dispatched to each rank, with their prompt tokens.
         routed = defaultdict(lambda: [0, 0])
         for head, rows in inst["mgr"]:
@@ -326,7 +381,18 @@ def analyze(run, lo_min, hi_min, out):
                 ["<1.1", "1.1-1.2", "1.2-1.35", "1.35-1.5", "1.5-1.75", "1.75-2", ">=2"]
             )
         }
-        series_for_plot[host] = (grid, run_r, t, tok, dec, period, sp, run_bs, bal_bs)
+        series_for_plot[host] = (
+            grid,
+            run_r,
+            t,
+            tok,
+            dec,
+            period,
+            sp,
+            run_bs,
+            bal_bs,
+            med,
+        )
         for k, v in S.items():
             print(f"  {k}: {v}")
     summary["tpot"] = tpot_bins(run, lo, hi)
@@ -416,34 +482,40 @@ def plots(series, lo, out):
     import matplotlib.pyplot as plt
 
     hosts = sorted(series)
-    # 1. Running requests per DP rank, 1 s means, one panel per decode instance.
+    # 1. Running requests across the DP ranks: min-max band and mean of the 4 ranks, 10 s means
+    #    (the style of report/viz/dp_spread.png; four overlapping lines would hide the spread).
     fig, axs = plt.subplots(
         len(hosts), 1, figsize=(13, 3.6 * len(hosts)), facecolor=SURFACE, squeeze=False
     )
     for ax, h in zip(axs[:, 0], hosts):
         grid, run_r = series[h][0], series[h][1]
-        k = 10
+        k = 100
         n = len(grid) // k
         x = (grid[: n * k].reshape(n, k).mean(1) - lo) / 60 + 20
-        for i in range(run_r.shape[0]):
-            ax.plot(
-                x,
-                run_r[i, : n * k].reshape(n, k).mean(1),
-                color=SERIES[i],
-                lw=1.2,
-                label=f"DP rank {i}",
-            )
+        m = run_r[:, : n * k].reshape(run_r.shape[0], n, k).mean(2)
+        spread = run_r.max(0) - run_r.min(0)
+        ax.fill_between(
+            x,
+            m.min(0),
+            m.max(0),
+            color="#b7d3f2",
+            lw=0,
+            label="min-max across the 4 DP ranks",
+        )
+        ax.plot(x, m.mean(0), color=SERIES[0], lw=2, label="mean of the 4 ranks")
         _style(ax)
         ax.set_title(
-            f"{h}: running requests per DP rank (1 s means)",
+            f"{h}: running requests per DP rank, 10 s means "
+            f"(instantaneous max-min p50 {q(spread, 50):.0f}, p90 {q(spread, 90):.0f})",
             loc="left",
             color=INK,
             fontsize=11,
         )
-        ax.set_ylabel("running requests", color=INK2)
+        ax.set_ylabel("running requests per rank", color=INK2)
+        ax.set_ylim(bottom=0)
     axs[-1, 0].set_xlabel("minutes into the measured hour", color=INK2)
     axs[0, 0].legend(
-        loc="upper center", bbox_to_anchor=(0.5, 1.28), ncol=4, frameon=False
+        loc="upper center", bbox_to_anchor=(0.5, 1.28), ncol=2, frameon=False
     )
     fig.tight_layout()
     fig.savefig(os.path.join(out, "running_per_rank.png"), dpi=110)
@@ -533,6 +605,66 @@ def plots(series, lo, out):
     ax.legend(frameon=False)
     fig.tight_layout()
     fig.savefig(os.path.join(out, "period_vs_spread.png"), dpi=110)
+    plt.close(fig)
+    # 5. Where the graph batch lands vs where balanced load would put it: share of steps per batch.
+    fig, ax = plt.subplots(figsize=(9, 4.5), facecolor=SURFACE)
+    h = hosts[0]
+    run_bs, bal_bs, dec = series[h][7], series[h][8], series[h][4]
+    sizes = sorted(
+        set(np.unique(run_bs[dec]).tolist()) | set(np.unique(bal_bs[dec]).tolist())
+    )
+    sizes = [b for b in sizes if b <= 24]
+    xi = np.arange(len(sizes))
+    act = [np.mean(run_bs[dec] == b) for b in sizes]
+    bal = [np.mean(bal_bs[dec] == b) for b in sizes]
+    ax.bar(
+        xi - 0.2,
+        act,
+        0.38,
+        color=SERIES[1],
+        label="actual: the busiest rank's batch, on the graph ladder",
+    )
+    ax.bar(
+        xi + 0.2,
+        bal,
+        0.38,
+        color=SERIES[0],
+        label="if balanced: the ranks' mean, on the ladder",
+    )
+    _style(ax)
+    ax.set_xticks(xi, [str(int(b)) for b in sizes])
+    ax.set_title(
+        f"{h}: decode graph batch per step, actual vs balanced (share of steps)",
+        loc="left",
+        color=INK,
+        fontsize=11,
+    )
+    ax.set_xlabel("graph batch (sequences per rank)", color=INK2)
+    ax.set_ylabel("share of decode steps", color=INK2)
+    ax.legend(frameon=False)
+    fig.tight_layout()
+    fig.savefig(os.path.join(out, "graph_batch_actual_vs_balanced.png"), dpi=110)
+    plt.close(fig)
+    # 6. Median step GPU time per graph batch, one line per instance.
+    fig, ax = plt.subplots(figsize=(9, 4.5), facecolor=SURFACE)
+    for i, h in enumerate(hosts):
+        med = series[h][9]
+        xs = sorted(med)
+        ax.plot(
+            xs, [med[b] for b in xs], color=SERIES[i], lw=2, marker="o", ms=8, label=h
+        )
+    _style(ax)
+    ax.set_title(
+        "Median step GPU time by decode graph batch (steady window)",
+        loc="left",
+        color=INK,
+        fontsize=11,
+    )
+    ax.set_xlabel("graph batch (sequences per rank)", color=INK2)
+    ax.set_ylabel("step GPU time, ms", color=INK2)
+    ax.legend(frameon=False)
+    fig.tight_layout()
+    fig.savefig(os.path.join(out, "gpu_ms_by_graph_batch.png"), dpi=110)
     plt.close(fig)
 
 

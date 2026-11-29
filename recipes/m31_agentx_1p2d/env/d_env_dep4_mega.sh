@@ -15,6 +15,9 @@ unset ${_drop}
 _keep=()
 for _n in "${D_ENV_NAMES[@]}"; do [[ "${_drop}" == *" ${_n}"[[:space:]]* ]] || _keep+=("${_n}"); done
 export ATOM_MEGA_A4W4=1
-D_ENV_NAMES=("${_keep[@]}" ATOM_MEGA_A4W4)
+# #114: MegaMoE from 8 DP-group rows (one DSpark request), not aiter's 256: faster than the MoRI + bf16
+# fallback at every row count measured, GSM8K-200 within bounds.
+export ATOM_MEGA_MIN_ROWS=8
+D_ENV_NAMES=("${_keep[@]}" ATOM_MEGA_A4W4 ATOM_MEGA_MIN_ROWS)
 D_SERVER_ARGS+=(--enable-dp-attention --enable-expert-parallel --moe-backend mega)
 unset _drop _keep _n

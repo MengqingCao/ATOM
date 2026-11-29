@@ -2306,6 +2306,12 @@ start_router() {
       --mooncake-admin-port "$(mooncake_pool_port "${ATOMESH_MOONCAKE_METRICS_PORT}" 0)"
     )
   fi
+  # ROUTER_PREPARE_QUEUE_TIMEOUT_MS: how long a request may wait for a preparation
+  # thread (router default 250 ms). With --kv-events every request is tokenized
+  # there, and a c240 AgentX burst waits longer: 504 prepare_queue_timeout (#110).
+  if [[ -n "${ROUTER_PREPARE_QUEUE_TIMEOUT_MS:-}" ]]; then
+    router_kv_events_args+=(--prepare-queue-timeout-ms "${ROUTER_PREPARE_QUEUE_TIMEOUT_MS}")
+  fi
   local -a router_cmd=(
     "${mesh_binary}" launch
     --host 0.0.0.0

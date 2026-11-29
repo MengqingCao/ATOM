@@ -16,7 +16,6 @@ import datetime
 import glob
 import json
 import os
-import re
 from collections import defaultdict
 
 import numpy as np
@@ -158,13 +157,12 @@ def analyze(run, lo_min, hi_min, out):
         tok = np.array(
             [rc[ranks[0]]["tok_per_rank"][i] for i in idx[ranks[0]]], dtype=float
         ).T  # [R, steps]
-        bs, ctx, dummy, meta, gpu, dt = (
+        bs, ctx, dummy, meta, gpu = (
             g("bs"),
             g("ctx_tok"),
             g("dummy"),
             g("meta_dt"),
             g("gpu_ms"),
-            g("dt"),
         )
         run_bs, run_tok, prefill = g("run_bs")[0], g("run_tok")[0], g("prefill").max(0)
         t = np.array([rc[ranks[0]]["wall"][i] for i in idx[ranks[0]]])

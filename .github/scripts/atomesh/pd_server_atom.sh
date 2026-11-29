@@ -2290,7 +2290,7 @@ start_router() {
       --prefill-policy cache_aware --decode-policy cache_aware
       --cache-threshold 0.8
       --balance-abs-threshold "${ROUTER_BALANCE_ABS_THRESHOLD:-20}"
-      --balance-rel-threshold 2.0
+      --balance-rel-threshold "${ROUTER_BALANCE_REL_THRESHOLD:-2.0}"
       --eviction-interval 300
     )
     router_rank_mapping_args=(--atom-pd-rank-mapping-policy "${ATOM_PD_RANK_MAPPING_POLICY}")

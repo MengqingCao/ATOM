@@ -464,6 +464,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # MegaMoE quantizes activations to MXFP4 (a4w4) rather than MXFP8 (a8w4).
     "ATOM_MEGA_A4W4": lambda: os.getenv("ATOM_MEGA_A4W4", "0") == "1",
+    # MegaMoE takes a step of at least this many DP-group rows; fewer run the
+    # MoRI + fused_moe fallback. Unset: from where aiter would quantize the
+    # standard method's activations to MXFP4 (256 rows by default).
+    "ATOM_MEGA_MIN_ROWS": lambda: _optional_int_env("ATOM_MEGA_MIN_ROWS", min_value=1),
     # MegaMoE stage 1 (aiter stage1_fused), i.e. which dispatch MegaMoEGfx1250
     # runs. 1: the compact plan -- routing/layout planning fused with a flydsl
     # TDM dispatch that writes the grouped GEMM's per-expert rows directly.

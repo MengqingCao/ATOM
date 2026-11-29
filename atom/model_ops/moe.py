@@ -2878,9 +2878,12 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         ATOM_MEGA_A4W4), takes a step of `rows` rows across the DP group: only
         where the standard method, on its separated gate/up layout, would
         quantize them to MXFP4. Below that it runs bf16 activations, and so
-        does the fallback."""
+        does the fallback. ATOM_MEGA_MIN_ROWS sets the floor instead."""
         from aiter.fused_moe import resolve_activation_dtype
 
+        floor = envs.ATOM_MEGA_MIN_ROWS
+        if floor is not None:
+            return rows >= floor
         return (
             resolve_activation_dtype(
                 self.quant_type,

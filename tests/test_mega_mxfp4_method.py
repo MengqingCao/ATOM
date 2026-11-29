@@ -471,6 +471,21 @@ def test_mega_takes_a_step_iff_the_standard_method_runs_mxfp4(
         assert {kwargs["swiglu_limit"] for kwargs in mega_method.mega} == {7.0}
 
 
+@pytest.mark.parametrize(
+    ("across_dp", "mega"), [((2, 2, 2, 1), False), ((2, 2, 2, 2), True)]
+)
+def test_the_min_rows_env_sets_megas_floor(mega_method, monkeypatch, across_dp, mega):
+    """ATOM_MEGA_MIN_ROWS=8: Mega from 8 group rows, without asking aiter."""
+    monkeypatch.setenv("ATOM_MEGA_MIN_ROWS", "8")
+    mega_method.across_dp = across_dp
+    for local_rows in across_dp:
+        _apply(mega_method, local_rows)
+
+    assert len(mega_method.mega) == (4 if mega else 0)
+    assert len(mega_method.fused_moe) == (0 if mega else 4)
+    assert not mega_method.resolved
+
+
 def test_the_fallback_runs_fused_moe_on_megas_interleaved_weights(mega_method):
     layer = mega_method.layer
     mega_method.across_dp = (2, 2, 2, 2)

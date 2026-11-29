@@ -26,6 +26,20 @@ CT=${COMPACT_TIMEOUT:-420}
 mkdir -p "$OUT"
 echo "$(date -u +%T) start A=$A B=$B OUT=$OUT"
 bash "$HERE/numa_snapshot.sh" "$A" "$B" > "$OUT/numa-before.txt"; cat "$OUT/numa-before.txt"
+# Clean page cache the pressure floor leaves alone (g52: 675-800 GiB a NUMA node, #110) is dropped first when
+# DROP_CLEAN_CACHE=1 (owner ruling 2026-11-29: echo 1 only, never 2 or 3), from a privileged container of
+# DROP_IMAGE as the launcher's compaction runs. Logs per-NUMA file and free 2 MiB GiB before and after.
+if [[ "${DROP_CLEAN_CACHE:-0}" == 1 ]]; then
+  for n in "$A" "$B"; do
+    ssh -o BatchMode=yes "$P$n" "huge() { awk -v d=\$1 '\$2==d\",\" && \$4==\"Normal\" {s=0; for(i=14;i<=NF;i++) s+=\$i*2^(i-5); printf \"%d\", s*4/1048576}' /proc/buddyinfo; }
+      snap() { for d in 0 1; do printf ' numa%s file %d free2M %d' \$d \$(awk '/FilePages/ {print int(\$4/1048576)}' /sys/devices/system/node/node\$d/meminfo) \$(huge \$d); done; }
+      echo \"drop_caches before:\$(snap)\"
+      docker run --rm --privileged --network none --entrypoint sh ${DROP_IMAGE:?set DROP_IMAGE with DROP_CLEAN_CACHE=1} -c 'sync; echo 1 > /proc/sys/vm/drop_caches' && echo 'drop_caches: echo 1 done' || echo 'drop_caches FAILED'
+      echo \"drop_caches after: \$(snap)\"" > "$OUT/drop-$n.log" 2>&1 &
+  done
+  wait
+  for n in "$A" "$B"; do echo "  drop $n: $(paste -sd'|' "$OUT/drop-$n.log")"; done
+fi
 declare -A FLOOR=(["$A"]=${FLOOR_A:-96} ["$B"]=${FLOOR_B:-96})
 declare -A WANT=(["$A:0"]=${TA0:-1184} ["$A:1"]=${TA1:-1280} ["$B:0"]=${TB0:-1184} ["$B:1"]=${TB1:-1264})
 pids=()

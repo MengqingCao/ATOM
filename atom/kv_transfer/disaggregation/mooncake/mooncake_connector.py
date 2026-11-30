@@ -10,6 +10,7 @@ KV cache data from producer (prefill) to consumer (decode) nodes.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import math
@@ -17,7 +18,7 @@ import os
 import re
 import threading
 import time
-from collections import OrderedDict, deque
+from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, astuple, dataclass, field
 from pathlib import Path
@@ -159,6 +160,50 @@ KV_CACHE_READY_EVENT_TTL_S = 600.0
 # dropped first, so a late transfer still finds that its prefill is complete.
 KV_CACHE_READY_EXPIRED_MAX = 1 << 16
 _IB_SYSFS_ROOT = Path("/sys/class/infiniband")
+
+
+class SendTiming:
+    """Seconds this process's P->D send workers spend per PP stage and phase
+    (``ATOM_PD_SEND_TIMING=1``), logged as one line a minute."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sums: dict = defaultdict(float)
+        self._counts: dict = defaultdict(int)
+        self._since = time.monotonic()
+
+    def add(self, key: str, seconds: float) -> None:
+        with self._lock:
+            self._sums[key] += seconds
+            self._counts[key] += 1
+            now = time.monotonic()
+            if now - self._since < 60:
+                return
+            span, sums, counts = now - self._since, dict(self._sums), dict(self._counts)
+            self._sums.clear()
+            self._counts.clear()
+            self._since = now
+        logger.info(
+            "[pd-send-timing] pid %d over %.0fs: %s",
+            os.getpid(),
+            span,
+            ", ".join(f"{k} {counts[k]}x {sums[k]:.3f}s" for k in sorted(sums)),
+        )
+
+
+SEND_TIMING = SendTiming() if envs.ATOM_PD_SEND_TIMING else None
+
+
+@contextlib.contextmanager
+def _send_phase(pp_rank: int, phase: str):
+    if SEND_TIMING is None:
+        yield
+        return
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        SEND_TIMING.add(f"pp{pp_rank}.{phase}", time.perf_counter() - started)
 
 
 class SlotPool:
@@ -2624,7 +2669,7 @@ class MooncakeConnector(KVConnectorBase):
                             self._dispatch_ready_chunked_requests()
                         else:
                             self._send_executor.submit(
-                                self._execute_transfer, request_data
+                                self._execute_timed_transfer, request_data
                             )
 
                     elif msg_type == MSG_LANDING_CREDIT:
@@ -2709,6 +2754,10 @@ class MooncakeConnector(KVConnectorBase):
     # -----------------------------------------------------------------
     # Producer: execute RDMA write
     # -----------------------------------------------------------------
+
+    def _execute_timed_transfer(self, request_data: dict) -> None:
+        with _send_phase(self.pp_rank, "transfer"):
+            self._execute_transfer(request_data)
 
     def _execute_transfer(self, request_data: dict) -> None:
         """Compute offsets and perform RDMA write for a single request."""
@@ -3804,26 +3853,29 @@ class MooncakeConnector(KVConnectorBase):
         """
         if self._passed_deadline(deadline, label, req_id):
             return None
-        pool_idx = self._kv_staging_slots.acquire()
+        with _send_phase(self.pp_rank, "slot_wait"):
+            pool_idx = self._kv_staging_slots.acquire()
         try:
             if self._passed_deadline(deadline, label, req_id):
                 return None
             staging = self._kv_staging[pool_idx]
             used = 0
-            try:
-                with torch.cuda.stream(stream):
-                    for pos, start, stop, offset in items:
-                        region = plan.regions[pos]
-                        end = offset + (stop - start) * region.gather.unit_bytes
-                        gather_units(
-                            self._kv_source_views[region.source_region],
-                            index[start:stop],
-                            staging[offset:end],
-                            region.gather,
-                        )
-                        used = max(used, end)
-            finally:
-                stream.synchronize()
+            # Timed through the synchronize: the staging copy's own cost.
+            with _send_phase(self.pp_rank, "gather"):
+                try:
+                    with torch.cuda.stream(stream):
+                        for pos, start, stop, offset in items:
+                            region = plan.regions[pos]
+                            end = offset + (stop - start) * region.gather.unit_bytes
+                            gather_units(
+                                self._kv_source_views[region.source_region],
+                                index[start:stop],
+                                staging[offset:end],
+                                region.gather,
+                            )
+                            used = max(used, end)
+                finally:
+                    stream.synchronize()
             if destination is None:
                 srcs, dsts, sizes = plan.direct_descriptors(
                     items, staging.data_ptr(), self._rdma_chunk_units
@@ -4284,7 +4336,11 @@ class MooncakeConnector(KVConnectorBase):
                 return self._completed_prefills[req_id]
             return None
 
-    def _rdma_write(
+    def _rdma_write(self, *args, **kwargs) -> bool | None:
+        with _send_phase(self.pp_rank, "rdma"):
+            return self._rdma_write_untimed(*args, **kwargs)
+
+    def _rdma_write_untimed(
         self,
         target: str,
         src_addrs: list[int],

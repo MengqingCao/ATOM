@@ -127,3 +127,15 @@ def test_whole_blocks_wait_for_a_free_staging_slot():
     sender.join(30)
     assert result == [True]
     check_whole_blocks(h, SRC, DST)
+
+
+def test_send_timing_counts_staged_phases(monkeypatch):
+    h = whole_block_harness(LAST)
+    timing = mc.SendTiming()
+    monkeypatch.setattr(mc, "SEND_TIMING", timing)
+    assert h.send(SRC, DST)
+    pp = h.c.pp_rank
+    assert {f"pp{pp}.{k}" for k in ("slot_wait", "gather", "rdma")} <= set(
+        timing._counts
+    )
+    assert all(v >= 0 for v in timing._sums.values())

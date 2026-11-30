@@ -66,8 +66,8 @@ elif [[ -z "${D_NICS:-}" ]]; then
   if [[ "${D_HALF}" == 0 ]]; then D_NICS=rdma0,rdma1,rdma2,rdma3; else D_NICS=rdma4,rdma5,rdma6,rdma7; fi
 fi
 # Decode admission on every decode (ROCm/ATOM#3147 #3165 #3173, on main): fraction / reserve are the decode-memory
-# exploration's knobs.
-D_PD_ADMISSION='{"enabled":true,"max_pending_kv_fraction":0.15,"num_reserved_decode_tokens":512}'
+# exploration's knobs. A wrapper may set D_PD_ADMISSION before sourcing this file (d_env_dep4_mega_adm30.sh).
+[[ -n "${D_PD_ADMISSION:-}" ]] || D_PD_ADMISSION='{"enabled":true,"max_pending_kv_fraction":0.15,"num_reserved_decode_tokens":512}'
 if [[ -n "${ROLE_IP:-}" && -n "${HANDSHAKE_PORT:-}" ]]; then _ip=${ROLE_IP}; _hs=${HANDSHAKE_PORT}; else
   _ip='${ROLE_IP}'; _hs='${HANDSHAKE_PORT}'; fi  # literal placeholders the CI launcher fills
 D_KV_TRANSFER_CONFIG="{\"kv_connector\":\"mooncake\",\"kv_role\":\"kv_consumer\",\"proxy_ip\":\"${_ip}\",\"handshake_port\":${_hs},\"protocol\":\"rdma\",\"ib_device\":\"${D_NICS}\",\"pd_admission\":${D_PD_ADMISSION}}"

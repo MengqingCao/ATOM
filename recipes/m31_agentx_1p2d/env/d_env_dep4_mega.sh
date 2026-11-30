@@ -1,5 +1,5 @@
 # MengqingCao/ATOM#108: the hour's decode role with the decodes switched to C2 (#81/#73):
-# DEP4 + MegaMoE a4w4, bf16 combine, DSpark draft at attention TP1, MNBT 512 as C2 ran.
+# DEP4 + MegaMoE a4w4 (from the checkpoint, #118), bf16 combine, DSpark draft at attention TP1, MNBT 512 as C2 ran.
 # d_env.sh's transport, KV, admission, spec and capacity settings stay; the c17 decode switches
 # are dropped (they target TP4 attention collectives; C2's decode ran none of them).
 D_MNBT=${D_MNBT:-512}
@@ -14,7 +14,6 @@ _drop=" ATOM_M3_AK_DECODE ATOM_P1_INDEXER_SPLIT4 ATOM_P1_INDEXER_SPLIT4_WIDE ATO
 unset ${_drop}
 _keep=()
 for _n in "${D_ENV_NAMES[@]}"; do [[ "${_drop}" == *" ${_n}"[[:space:]]* ]] || _keep+=("${_n}"); done
-export ATOM_MEGA_A4W4=1
-D_ENV_NAMES=("${_keep[@]}" ATOM_MEGA_A4W4)
+D_ENV_NAMES=("${_keep[@]}")
 D_SERVER_ARGS+=(--enable-dp-attention --enable-expert-parallel --moe-backend mega)
 unset _drop _keep _n

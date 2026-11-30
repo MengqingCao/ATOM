@@ -136,6 +136,24 @@ class MoEActivationQuant(Enum):
         return MoEActivationQuant.BF16
 
 
+def declared_input_quant_dtype(config, root_config) -> str | None:
+    """The activation dtype a Quark checkpoint declares for its layers
+    (``global_quant_config.input_tensors.dtype``), or None. A model may pass a
+    sub-config (a VL wrapper's ``text_config``) that lacks the checkpoint's
+    ``quantization_config``, which then lives on the root config. A layer
+    built without a config keeps declaring none."""
+    qc = getattr(config, "quantization_config", None)
+    if qc is None and config is not None:
+        qc = getattr(root_config, "quantization_config", None)
+    try:
+        return (
+            qc.get("global_quant_config", "").get("input_tensors", "").get("dtype", "")
+        )
+    except AttributeError:
+        # global quant config does not exist, no activation loaded
+        return None
+
+
 class FusedMoeWeightScaleSupported(Enum):
     """Supported quantization strategies for MoE weight scales."""
 
@@ -2833,12 +2851,29 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
     """MXFP4 MoE method backed by the fused FlyDSL MegaMoE pipeline."""
 
+    @staticmethod
+    def mega_quant(moe: FusedMoEConfig) -> str:
+        """Activation x weight format of the MegaMoEV2 instances: MXFP4 where the
+        checkpoint declares MXFP4 expert activations, else a8w4 (FP8/MXFP8, or
+        none declared)."""
+        act_quant = MoEActivationQuant.from_model_config(
+            getattr(moe, "a_quant_dtype", None)
+        )
+        return "a4w4" if act_quant is MoEActivationQuant.FP4 else "a8w4"
+
     def __init__(self, quant_config: LayerQuantConfig, moe: FusedMoEConfig):
         super().__init__(quant_config, moe)
         # Mega owns the weight layout and the complete routed-MoE execution.
         # Standard Triton weight/forward paths must not preempt it.
         self.use_triton = False
         self.use_triton_decode = False
+
+    def create_weights(self, layer: torch.nn.Module, *args, **kwargs):
+        from atom.model_ops.fused_moe.flydsl_mega_experts import register_mega_layer
+
+        # The large-input route gives each layer id its own protocol slot.
+        register_mega_layer(layer)
+        super().create_weights(layer, *args, **kwargs)
 
     def _process_weight_layout_after_loading(self, layer) -> None:
         from atom.model_ops.fused_moe.flydsl_mega_experts import build_mega_weights
@@ -2856,103 +2891,23 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         logger.info("Prepared MegaMoE weights for fused MoE layer")
 
     def init_prepare_finalize(self, layer: torch.nn.Module):
-        # Mega includes dispatch, both GEMMs, and combine. The MoRI
-        # prepare/finalize modular kernel the parent builds serves the steps
-        # Mega does not take (`apply`), over the same weights, with bf16 rows on
-        # its wire as Mega's dispatch takes them.
+        # Mega includes dispatch, both GEMMs, and combine, so it must not
+        # allocate the standard MORI prepare/finalize modular kernel. Instead it
+        # installs itself as the whole-pipeline `fused_experts` backend, so the
+        # post-routing tail of the inherited `apply` dispatches to it exactly the
+        # way it dispatches to the MORI modular kernel.
         from atom.model_ops.fused_moe.flydsl_mega_experts import MegaFusedExperts
 
-        self.routed_rows_wire = None
-        super().init_prepare_finalize(layer)
-        self.mori_experts = self.fused_experts
+        self.moe_quant_config = self.get_fused_moe_quant_config(layer)
         self.fused_experts = MegaFusedExperts(
             layer,
             model_dim=self.hidden_size,
             inter_dim=self.intermediate_size,
             mtpr=self.moe.max_num_tokens,
-            quant="a4w4" if envs.ATOM_MEGA_A4W4 else "a8w4",
+            quant=self.mega_quant(self.moe),
         )
-
-    def mega_runs(self, layer: torch.nn.Module, rows: int) -> bool:
-        """Whether Mega, which quantizes activations to MXFP8 (MXFP4 under
-        ATOM_MEGA_A4W4), takes a step of `rows` rows across the DP group: only
-        where the standard method, on its separated gate/up layout, would
-        quantize them to MXFP4. Below that it runs bf16 activations, and so
-        does the fallback."""
-        from aiter.fused_moe import resolve_activation_dtype
-
-        return (
-            resolve_activation_dtype(
-                self.quant_type,
-                layer._mega_w1.dtype,
-                activation=layer.activation,
-                gate_mode=GateMode.SEPARATED,
-                M=rows,
-            )
-            == dtypes.fp4x2
-        )
-
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        topk_weights: torch.Tensor,
-        topk_ids: torch.Tensor,
-        global_num_experts: int = -1,
-        expert_map: torch.Tensor | None = None,
-        apply_router_weight_on_input: bool = False,
-        activation: ActivationType = ActivationType.Silu,
-        prefix: str = "",
-        x_scale: torch.Tensor | None = None,
-        scheduled_tokens_gpu: torch.Tensor | None = None,
-        shared_add: torch.Tensor | None = None,
-        shared_ready: torch.cuda.Event | None = None,
-    ) -> torch.Tensor:
-        # The group's rows, the count the standard method's MoE sees for the
-        # same requests: every rank makes the same choice. Without the table
-        # (a TBO ubatch that exchanged none) Mega takes the step, as it always did.
-        context = get_forward_context().context
-        across_dp = None if context is None else context.running_tokens_across_dp
-        if (
-            self.mori_experts is None
-            or across_dp is None
-            or self.mega_runs(layer, sum(across_dp))
-        ):
-            return self.fused_experts(
-                hidden_states=x,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                global_num_experts=global_num_experts,
-                activation=activation,
-                apply_router_weight_on_input=apply_router_weight_on_input,
-                x_scale=x_scale,
-            )
-        # w13_weight is emptied and is_guinterleave does not describe Mega's
-        # weights, so the fallback names both: Mega's gate/up-interleaved weights.
-        return self.mori_experts(
-            hidden_states=x,
-            w1=layer._mega_w1,
-            w2=layer._mega_w2,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            activation=activation,
-            quant_type=self.quant_type,
-            apply_router_weight_on_input=apply_router_weight_on_input,
-            global_num_experts=global_num_experts,
-            expert_map=expert_map,
-            expert_mask=layer.expert_mask,
-            w1_scale=layer._mega_w1_scale,
-            w2_scale=layer._mega_w2_scale,
-            bias1=layer.w13_bias,
-            bias2=layer.w2_bias,
-            hidden_pad=self.hidden_pad,
-            intermediate_pad=self.intermediate_pad,
-            moe_extra_args={
-                "gate_mode": GateMode.INTERLEAVE.value,
-                "swiglu_limit": getattr(layer, "swiglu_limit", 0.0),
-            },
-            x_scale=x_scale,
-        )
+        # MegaMoE quantizes the bf16 rows itself, inside its dispatch.
+        self.routed_rows_wire = None
 
     def get_eplb_weight_views(self, layer: torch.nn.Module) -> list[torch.Tensor]:
         """Return expert-major views owned by EPLB."""
@@ -4104,15 +4059,7 @@ class FusedMoE(torch.nn.Module):
             # describe the converted layer's activations.
             a_quant_dtype = None
         else:
-            try:
-                a_quant_dtype = (
-                    config.quantization_config.get("global_quant_config", "")
-                    .get("input_tensors", "")
-                    .get("dtype", "")
-                )
-            except AttributeError:
-                # global quant config does not exist, no activation loaded
-                a_quant_dtype = None
+            a_quant_dtype = declared_input_quant_dtype(config, atom_config.hf_config)
 
         moe = FusedMoEConfig(
             num_experts=self.global_num_experts,

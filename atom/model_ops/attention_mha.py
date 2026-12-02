@@ -2275,7 +2275,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             **self._select_page_kwargs,
         )
 
-    def _takes_fused_nvfp4_decode(self, index_q, sparse_metadata, max_query_len) -> bool:
+    def _takes_fused_nvfp4_decode(
+        self, index_q, sparse_metadata, max_query_len, num_reqs=0
+    ) -> bool:
         """Whether this decode runs the request-level NVFP4 kernel that selects the top-k
         itself from the index scores (``ATOM_M3_FUSED_DECODE=1``): NVFP4 KV and index, a
         scoring layer (not a top-k reuser), no indexer CP, 16 query heads per kv head,
@@ -2292,8 +2294,12 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             or max_query_len not in (1, 2, 4, 8)
         ):
             return False
-        from atom.model_ops.minimax_m3.sparse_pa_nvfp4_q8 import CAP
+        from atom.model_ops.minimax_m3.sparse_pa_nvfp4_q8 import CAP, MAX_UNITS
 
+        # one work unit per (request, query row, kv head): TP1 attention (4 kv heads)
+        # reaches the kernel's unit cap at 128 requests of 8 rows
+        if num_reqs * max_query_len * self.num_kv_heads > MAX_UNITS:
+            return False
         scorer = sparse_metadata.index_scorer
         return (
             scorer is not None
@@ -2435,7 +2441,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             )
         )
         if not ak_decode and self._takes_fused_nvfp4_decode(
-            index_q, sparse_metadata, max_query_len
+            index_q, sparse_metadata, max_query_len, decode_md.seq_lens.shape[0]
         ):
             return self._sparse_decode_fused_nvfp4(
                 q, k_cache, index_q, sparse_metadata, decode_md, rows, max_query_len, topk_key

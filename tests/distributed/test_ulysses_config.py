@@ -80,15 +80,37 @@ def test_unsharded_execution_paths_are_rejected(overrides, reason):
 
 
 @pytest.mark.parametrize(
-    "sp,ep,error", [(4, False, None), (1, False, "expert"), (1, True, None)]
+    "sp,ep,tp,error",
+    [(4, False, 1, None), (1, True, 1, None), (1, False, 4, None), (1, False, 1, "TP")],
 )
-def test_mega_moe_backend_needs_expert_parallelism_only_without_sp(sp, ep, error):
-    # Under SP it selects SP MegaMoE; _init_sequence_parallel refuses EP there.
+def test_mega_moe_backend_needs_expert_parallelism_or_sp_or_tp(sp, ep, tp, error):
+    # Under SP it selects SP MegaMoE (_init_sequence_parallel refuses EP there),
+    # on pure TP its TP mode.
     config = atom_config_double(
-        moe_backend="mega", sequence_parallel_size=sp, enable_expert_parallel=ep
+        moe_backend="mega",
+        sequence_parallel_size=sp,
+        enable_expert_parallel=ep,
+        tensor_parallel_size=tp,
     )
     with pytest.raises(ValueError, match=error) if error else nullcontext():
         Config._init_moe_backend(config)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [{"enable_tbo": True}, {"enable_tbo_decode": True}, {"weight_sync_runner": True}],
+)
+def test_tp_mega_moe_refuses_tbo_and_weight_sync_runners(override):
+    # One runtime and route scratch serve one step at a time; the shuffled
+    # shared-expert copies are derived once, at load.
+    config = atom_config_double(moe_backend="mega", tensor_parallel_size=4, **override)
+    with pytest.raises(ValueError, match="pure TP does not support"):
+        Config._init_moe_backend(config)
+    # SP keeps its own refusal (`_init_sequence_parallel`), EP is unaffected.
+    for other in ({"sequence_parallel_size": 4}, {"enable_expert_parallel": True}):
+        Config._init_moe_backend(
+            atom_config_double(moe_backend="mega", **other, **override)
+        )
 
 
 def test_minimax_m3_serves_text_only_under_sp():

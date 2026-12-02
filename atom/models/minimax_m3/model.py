@@ -20,7 +20,7 @@ from aiter.rotary_embedding import get_rope
 from torch import nn
 from transformers import PretrainedConfig
 
-from atom.config import Config, QuantizationConfig
+from atom.config import Config, QuantizationConfig, get_current_atom_config
 from atom.distributed.indexer_cp import indexer_cp_enabled
 from atom.distributed.ulysses_sp import local_num_kv_heads
 from atom.model_ops import module_dispatch_ops as _module_dispatch_ops  # noqa: F401
@@ -31,6 +31,7 @@ from atom.model_ops.base_attention import (
     _flydsl_plan_max_batch,
 )
 from atom.model_ops.embed_head import ParallelLMHead, VocabParallelEmbedding
+from atom.model_ops.fused_moe.sp_mega_moe import tp_mega_moe_selected
 from atom.model_ops.layernorm import (
     GemmaRMSNorm,
     fused_allreduce_gemma_rms_norm,
@@ -49,6 +50,7 @@ from atom.model_ops.minimax_m3 import tp1_prefill
 from atom.model_ops.minimax_m3.sparse_attn import (
     SPARSE_BLOCK_SIZE,
 )
+from atom.model_ops.module_dispatch_ops import tp_mega_moe_forward_op
 from atom.model_ops.moe import FusedMoE, Mxfp4MoEMethod
 from atom.model_ops.mx8_fused import swiglu_oai_quant_fp8
 from atom.model_ops.swiglu_oai import swiglu_oai_split
@@ -91,12 +93,19 @@ def _p1_aux_offset(rows: int) -> int:
         ctx = get_forward_context().context
     except Exception:  # noqa: BLE001
         return -1
-    if ctx is None or ctx.is_prefill or getattr(ctx, "is_draft", False) or ctx.ubatch_token_order is not None:
+    if (
+        ctx is None
+        or ctx.is_prefill
+        or getattr(ctx, "is_draft", False)
+        or ctx.ubatch_token_order is not None
+    ):
         return -1
     return int(ctx.ubatch_token_offset or 0)
 
 
-_P1_AUX_BUFS: dict = {}  # tapped layer id -> the drafter's capture buffer (set_aux_hidden_state_rows)
+_P1_AUX_BUFS: dict = (
+    {}
+)  # tapped layer id -> the drafter's capture buffer (set_aux_hidden_state_rows)
 
 
 def _p1_aux_rows(ctx, n: int):
@@ -108,10 +117,13 @@ def _p1_aux_rows(ctx, n: int):
     return slice(off, off + n)
 
 
-def _p1_aux_tap(hidden_states: torch.Tensor, residual: torch.Tensor, layer: int) -> None:
+def _p1_aux_tap(
+    hidden_states: torch.Tensor, residual: torch.Tensor, layer: int
+) -> None:
     """The tap of ``layer`` (writes its capture buffer itself, the hook records nothing): on deferred forwards
     nothing (the next tail writes it), else ``all_reduce(hidden) + residual`` as before. ``hidden_states`` is
-    declared mutated only to keep the call ordered and alive in the compiled graph; it is not written."""
+    declared mutated only to keep the call ordered and alive in the compiled graph; it is not written.
+    """
     if _p1_aux_offset(hidden_states.shape[0]) >= 0:
         return
     try:
@@ -121,19 +133,24 @@ def _p1_aux_tap(hidden_states: torch.Tensor, residual: torch.Tensor, layer: int)
     if ctx is not None and getattr(ctx, "is_draft", False):
         return
     buf = _P1_AUX_BUFS[layer]
-    buf[_p1_aux_rows(ctx, hidden_states.shape[0])] = tensor_model_parallel_all_reduce(hidden_states) + residual
+    buf[_p1_aux_rows(ctx, hidden_states.shape[0])] = (
+        tensor_model_parallel_all_reduce(hidden_states) + residual
+    )
 
 
-def _p1_aux_tap_fake(hidden_states: torch.Tensor, residual: torch.Tensor, layer: int) -> None:
+def _p1_aux_tap_fake(
+    hidden_states: torch.Tensor, residual: torch.Tensor, layer: int
+) -> None:
     return None
 
 
 def _p1_aux_capture(residual: torch.Tensor, layer: int) -> None:
     """The fused tail after ``layer``: on deferred forwards copy its residual out (== the tap's aux) into the
-    tap's capture buffer. ``residual`` is declared mutated only to keep the call ordered; it is not written."""
+    tap's capture buffer. ``residual`` is declared mutated only to keep the call ordered; it is not written.
+    """
     off = _p1_aux_offset(residual.shape[0])
     if off >= 0:
-        _P1_AUX_BUFS[layer][off: off + residual.shape[0]].copy_(residual)
+        _P1_AUX_BUFS[layer][off : off + residual.shape[0]].copy_(residual)
 
 
 def _p1_aux_capture_fake(residual: torch.Tensor, layer: int) -> None:
@@ -143,10 +160,12 @@ def _p1_aux_capture_fake(residual: torch.Tensor, layer: int) -> None:
 if _P1_AUX_NEXT_MIN_ROWS > 0:
     # the capture buffers are NOT op arguments: as a graph input mutated twice (the hook and the tail) the compiled
     # graph cloned and copied back each whole buffer every step (+1.6 ms at 96 rows, L2 run)
-    p1_aux_tap_op = direct_register_custom_op("p1_minimax_aux_tap", _p1_aux_tap, ["hidden_states"],
-                                              _p1_aux_tap_fake)
-    p1_aux_capture_op = direct_register_custom_op("p1_minimax_aux_capture", _p1_aux_capture, ["residual"],
-                                                  _p1_aux_capture_fake)
+    p1_aux_tap_op = direct_register_custom_op(
+        "p1_minimax_aux_tap", _p1_aux_tap, ["hidden_states"], _p1_aux_tap_fake
+    )
+    p1_aux_capture_op = direct_register_custom_op(
+        "p1_minimax_aux_capture", _p1_aux_capture, ["residual"], _p1_aux_capture_fake
+    )
 
 
 def _get_text_config(config: PretrainedConfig) -> PretrainedConfig:
@@ -232,6 +251,19 @@ def _is_moe_layer(config: PretrainedConfig, layer_id: int) -> bool:
     if moe_layer_freq is None:
         return True
     return moe_layer_freq[layer_id] != 0
+
+
+def _tp_mega_layer(config: PretrainedConfig, layer_id: int) -> bool:
+    """Whether layer ``layer_id``'s MoE runs TP MegaMoE (``--moe-backend mega``
+    on pure TP). Its output is then all-reduced in the kernel on every step,
+    so whatever reads it next -- the next input norm, the final norm, the
+    DSpark tap -- skips its all-reduce."""
+    return (
+        tp_mega_moe_selected(get_current_atom_config())
+        and layer_id >= 0
+        and _is_moe_layer(config, layer_id)
+        and get_tensor_model_parallel_world_size() > 1
+    )
 
 
 def _rope_theta(config: PretrainedConfig) -> float:
@@ -392,9 +424,17 @@ class MiniMaxM3MLP(nn.Module):
         self, x: torch.Tensor, x_scale: torch.Tensor | None = None
     ) -> torch.Tensor:
         gate_up = self.gate_up_proj(x, x_scale=x_scale)
-        dg_ws = getattr(self.down_proj, "_ak_weight_scale", None) if _DG_DENSE_AK else None
-        if (dg_ws is not None and self.act_quant_fp8 and gate_up.shape[-1] == 6144 and gate_up.dim() == 2
-                and gate_up.shape[0] in _DG_DENSE_AK_ROWS and _dg_dense_ak_ready(gate_up.device)):
+        dg_ws = (
+            getattr(self.down_proj, "_ak_weight_scale", None) if _DG_DENSE_AK else None
+        )
+        if (
+            dg_ws is not None
+            and self.act_quant_fp8
+            and gate_up.shape[-1] == 6144
+            and gate_up.dim() == 2
+            and gate_up.shape[0] in _DG_DENSE_AK_ROWS
+            and _dg_dense_ak_ready(gate_up.device)
+        ):
             # p1/dense-gemm ATOM_DG_DENSE_AK=1: same fp32 SwiGLU-OAI + bf16 rounding + MXFP8 rule as
             # swiglu_oai_quant_fp8, codes written where amd-kernels' down GEMM reads them (no quantizer launch)
             from amd_kernels.activation.swiglu_oai_mxfp8_i3072 import swiglu_oai_mxfp8
@@ -402,9 +442,17 @@ class MiniMaxM3MLP(nn.Module):
 
             m = gate_up.shape[0]
             tile = _akg.prequant_code_tile_rows(m, 6144, 3072, torch.bfloat16)
-            qd, sd = swiglu_oai_mxfp8(gate_up, self.swiglu_alpha, self.swiglu_beta, self.swiglu_limit, tile,
-                                      form="fp32")
-            return _akg.mxfp8_gemm_prequant(qd, sd, self.down_proj.weight, dg_ws, torch.bfloat16, m)
+            qd, sd = swiglu_oai_mxfp8(
+                gate_up,
+                self.swiglu_alpha,
+                self.swiglu_beta,
+                self.swiglu_limit,
+                tile,
+                form="fp32",
+            )
+            return _akg.mxfp8_gemm_prequant(
+                qd, sd, self.down_proj.weight, dg_ws, torch.bfloat16, m
+            )
         if self.act_quant_fp8:
             xq, xs = swiglu_oai_quant_fp8(
                 gate_up,
@@ -434,7 +482,6 @@ class MiniMaxM3MoE(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        del layer_id
         tp_size = get_tensor_model_parallel_world_size()
         if tp_size > config.num_local_experts:
             raise ValueError(
@@ -486,6 +533,26 @@ class MiniMaxM3MoE(nn.Module):
         self.fuse_shared_experts = (
             getattr(self.experts, "num_fused_shared_experts", 0) > 0
         )
+        # TP MegaMoE: one AITER launch runs the routed experts, the MXFP8
+        # shared expert (kept MXFP8, AITER's `w1_shared`) and the all-reduce,
+        # on every step, so the output is all-reduced.
+        self.tp_mega = _tp_mega_layer(config, layer_id)
+        # The MXFP8 shared expert in AITER's layout, owned here and handed to
+        # the backend explicitly (`process_weights_after_loading`).
+        self.tp_mega_shared: dict[str, torch.Tensor] | None = None
+        if self.tp_mega:
+            if self.fuse_shared_experts or not getattr(config, "n_shared_experts", 0):
+                raise ValueError(
+                    "--moe-backend mega on pure TP needs MiniMax-M3's MXFP8 shared "
+                    "expert kept apart (unset ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4)"
+                )
+            self.layer_name = prefix
+            context = (
+                get_current_atom_config().compilation_config.static_forward_context
+            )
+            if prefix in context:
+                raise ValueError(f"Duplicate layer name: {prefix}")
+            context[prefix] = self
 
         self.shared_experts: MiniMaxM3MLP | None = None
         if getattr(config, "n_shared_experts", 0) and not self.fuse_shared_experts:
@@ -502,6 +569,11 @@ class MiniMaxM3MoE(nn.Module):
             if ak_moe.enabled() and self.shared_experts is not None
             else None
         )
+        if self.tp_mega and self.ak_moe is not None:
+            raise ValueError(
+                "--moe-backend mega on pure TP runs the MoE block on TP MegaMoE; "
+                "unset ATOM_M3_AK_MOE"
+            )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self.ak_moe is None:
@@ -515,6 +587,48 @@ class MiniMaxM3MoE(nn.Module):
     def aiter_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         orig_shape = hidden_states.shape
         hidden_states = hidden_states.view(-1, orig_shape[-1])
+        if self.tp_mega:
+            output = tp_mega_moe_forward_op(hidden_states, self.layer_name)
+        else:
+            output = self._forward(hidden_states)
+        return output.view(orig_shape)
+
+    def process_weights_after_loading(self) -> None:
+        """TP MegaMoE: the shared expert in the layout of AITER's kernel. The
+        loader processes a parent before its children, so the MLP's weights
+        are still the row-major MXFP8 checkpoint bytes here (the MLP then
+        shuffles its own copy, which TP MegaMoE does not read).
+        Derived once: `Config._init_moe_backend` refuses this backend under a
+        runner that sleeps or syncs weights."""
+        if not self.tp_mega:
+            return
+        from atom.model_ops.fused_moe.sp_mega_moe import tp_shared_expert_weights
+
+        gate_up, down = self.shared_experts.gate_up_proj, self.shared_experts.down_proj
+        shared = tp_shared_expert_weights(
+            gate_up.weight.data,
+            gate_up.weight_scale.data,
+            down.weight.data,
+            down.weight_scale.data,
+        )
+        # Non-persistent buffers of this block, so the weight manifest and IPC
+        # weight transfer (`named_buffers()`) see them; `tp_mega_shared` keeps
+        # the same tensors, keyed by AITER kwarg.
+        for kwarg, tensor in shared.items():
+            self.register_buffer(f"tp_mega_{kwarg}", tensor, persistent=False)
+        self.tp_mega_shared = shared
+
+    def tp_mega_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """The block's all-reduced output, from the TP MegaMoE kernel on every
+        step (routed + shared expert + all-reduce). Behind the custom op
+        `tp_mega_moe_forward`, which runs it eagerly (or while recording a
+        graph bucket) with the real row count."""
+        router_logits = self.gate(hidden_states)
+        return self.experts.sp_mega_moe.forward(
+            self.experts, hidden_states, router_logits, self.tp_mega_shared
+        )
+
+    def _forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         router_logits = self.gate(hidden_states)
 
         routed_output = self.experts(
@@ -527,7 +641,7 @@ class MiniMaxM3MoE(nn.Module):
         if self.shared_experts is not None:
             routed_output = routed_output + self.shared_experts(hidden_states)
 
-        return routed_output.view(orig_shape)
+        return routed_output
 
 
 class MiniMaxM3Attention(nn.Module):
@@ -763,8 +877,14 @@ class MiniMaxM3SparseAttention(nn.Module):
 
         impl = self.attn.impl
         self.qkv_proj._p1_front = p1_front.layer_ok(
-            self.num_heads, self.num_kv_heads, self.num_idx_heads, rotary_dim, cache_config,
-            getattr(impl, "index_cache_dtype", None), self.skip_index_topk, getattr(impl, "per_token_fp8_out", False),
+            self.num_heads,
+            self.num_kv_heads,
+            self.num_idx_heads,
+            rotary_dim,
+            cache_config,
+            getattr(impl, "index_cache_dtype", None),
+            self.skip_index_topk,
+            getattr(impl, "per_token_fp8_out", False),
         )
 
     def attend(
@@ -806,7 +926,9 @@ class MiniMaxM3SparseAttention(nn.Module):
         hidden_states_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self._ak_oproj():
-            return self.attend(positions, hidden_states, hidden_states_scale, fuse_oproj=True)
+            return self.attend(
+                positions, hidden_states, hidden_states_scale, fuse_oproj=True
+            )
         attn_output = self.attend(positions, hidden_states, hidden_states_scale)
         if isinstance(attn_output, tuple):
             return self.o_proj(*attn_output)
@@ -829,7 +951,10 @@ class MiniMaxM3SparseAttention(nn.Module):
 
 
 class MiniMaxM3DecoderLayer(nn.Module):
-    _p1_aux_prev = None  # ATOM_P1_DSPARK_AUX_NEXT: id of the tapped layer before this one
+    _p1_aux_prev = (
+        None  # ATOM_P1_DSPARK_AUX_NEXT: id of the tapped layer before this one
+    )
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -882,6 +1007,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self.tp1 = False
         self.tp1_defer = False
         self.tp1_ffn_name = ""
+        # A TP MegaMoE layer before this one all-reduced its output already.
+        self.input_reduced = _tp_mega_layer(config, layer_num - 1)
 
     def enable_tp1(self, prefix: str) -> None:
         """Run this layer on tp1_prefill's fused ops if its parts allow it: the
@@ -1022,7 +1149,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
         elif fuse_input_ar_rmsnorm_quant:
             hidden_states, hidden_states_scale, residual = (
                 fused_allreduce_gemma_rms_norm_quant(
-                    hidden_states, residual, self.input_layernorm
+                    hidden_states,
+                    residual,
+                    self.input_layernorm,
+                    reduced=self.input_reduced,
                 )
             )
         elif self._p1_ar_codes():
@@ -1033,14 +1163,19 @@ class MiniMaxM3DecoderLayer(nn.Module):
             )
         else:
             hidden_states, residual = fused_allreduce_gemma_rms_norm(
-                hidden_states, residual, self.input_layernorm
+                hidden_states,
+                residual,
+                self.input_layernorm,
+                reduced=self.input_reduced,
             )
 
         # Eagle3 aux hidden state = the all-reduced residual stream entering this
         # layer (post input-norm). Captured here, not as `hidden_states + residual`
         # in the model loop, because M3's fused all-reduce RMSNorm leaves that sum
         # TP-partial / NaN-prone under CUDAGraph.
-        if self._p1_aux_prev is not None:  # ATOM_P1_DSPARK_AUX_NEXT: the previous layer's deferred tap
+        if (
+            self._p1_aux_prev is not None
+        ):  # ATOM_P1_DSPARK_AUX_NEXT: the previous layer's deferred tap
             p1_aux_capture_op(residual, self._p1_aux_prev)
         aux_hidden_state = residual.clone() if capture_aux else None
 
@@ -1068,33 +1203,37 @@ class MiniMaxM3DecoderLayer(nn.Module):
 
     def _p1_ar_codes(self) -> bool:
         """ATOM_P1_AR_QKV_CODES (p1/ar-epilogue, default off): this layer's qkv linear runs p1_front's chain on
-        amd-kernels' MXFP8 GEMM, so its pre-attention tail may emit the codes (decided per call at run time)."""
+        amd-kernels' MXFP8 GEMM, so its pre-attention tail may emit the codes (decided per call at run time).
+        """
         from atom.model_ops.minimax_m3 import p1_front
 
         qkv = self.self_attn.qkv_proj
         return (
-            p1_front.AR_CODES
+            # its fused all-reduce tail would reduce a TP MegaMoE output twice
+            not self.input_reduced
+            and p1_front.AR_CODES
             and getattr(qkv, "_p1_front", False)
             and getattr(qkv, "_ak_weight_scale", None) is not None
             and getattr(qkv, "bias", None) is None
         )
 
-    @staticmethod
-    def aux_hidden_state(output: tuple) -> torch.Tensor:
+    def aux_hidden_state(self, output: tuple) -> torch.Tensor:
         """This layer's output as a DSpark draft reads it: the residual stream
         after the layer, ``hidden + residual``.
 
         ``hidden`` is TP-partial -- o_proj and the FFN skip their all-reduce,
         which the next layer's fused all-reduce RMSNorm performs -- so it is
         reduced here first. That costs one all-reduce per tapped layer per
-        target forward, only when a DSpark drafter taps this layer.
+        target forward, only when a DSpark drafter taps this layer (not after
+        a TP MegaMoE layer, whose output is all-reduced already).
         """
         if isinstance(output, sp_prefill.ShardedOutput):
             return output.sp.aux_hidden_state(output)
         hidden_states, residual = output[0], output[1]
         if isinstance(hidden_states, tuple):  # a tp1_prefill MoE layer's pair
             hidden_states = tp1_prefill.materialize(*hidden_states)
-        if get_tensor_model_parallel_world_size() > 1:
+        reduced = self.is_moe_layer and self.block_sparse_moe.tp_mega
+        if get_tensor_model_parallel_world_size() > 1 and not reduced:
             hidden_states = tensor_model_parallel_all_reduce(hidden_states)
         return hidden_states + residual
 
@@ -1159,6 +1298,8 @@ class MiniMaxM3Model(nn.Module):
         # Eagle3 aux hidden-state capture layer ids. Empty unless an Eagle3 drafter
         # registers them via MiniMaxM3SparseForCausalLM.set_aux_hidden_state_layers.
         self.aux_hidden_state_layers: tuple[int, ...] = ()
+        # A last TP MegaMoE layer all-reduced its output already.
+        self.norm_input_reduced = _tp_mega_layer(config, config.num_hidden_layers - 1)
 
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"], config.hidden_size
@@ -1168,8 +1309,15 @@ class MiniMaxM3Model(nn.Module):
     def set_aux_hidden_state_rows(self, layer_ids, buffers) -> None:
         """ATOM_P1_DSPARK_AUX_NEXT: register each DSpark tap's capture buffer, bind the tap to the fused tail after
         the tapped layer (the next layer's input tail; the final norm after the last layer) and route the tap
-        through ``_p1_aux_tap``. Called once by the drafter after it installed its hooks; no-op with the flag off."""
+        through ``_p1_aux_tap``. Called once by the drafter after it installed its hooks; no-op with the flag off.
+        """
         if _P1_AUX_NEXT_MIN_ROWS <= 0 or get_tensor_model_parallel_world_size() <= 1:
+            return
+        if any(
+            getattr(layer, "input_reduced", False)
+            for layer in self.layers[self.start_layer : self.end_layer]
+        ):
+            # TP MegaMoE outputs are all-reduced already; the fused tap would reduce them again
             return
         for lid, buf in zip(layer_ids, buffers):
             if lid < self.start_layer or lid >= self.end_layer or buf.numel() == 0:
@@ -1182,7 +1330,9 @@ class MiniMaxM3Model(nn.Module):
                 continue
             _P1_AUX_BUFS[lid] = buf
             # instance attribute over the staticmethod: the hook gets None (records nothing), the op writes
-            self.layers[lid].aux_hidden_state = functools.partial(_p1_aux_hidden_state, layer=lid)
+            self.layers[lid].aux_hidden_state = functools.partial(
+                _p1_aux_hidden_state, layer=lid
+            )
 
     def _enable_tp1(self, prefix: str) -> None:
         """tp1_prefill's fused ops on this stage's layers that allow them. A MoE
@@ -1234,9 +1384,11 @@ class MiniMaxM3Model(nn.Module):
             )
 
         hidden_states, residual = fused_allreduce_gemma_rms_norm(
-            hidden_states, residual, self.norm
+            hidden_states, residual, self.norm, reduced=self.norm_input_reduced
         )
-        if self._p1_aux_last is not None:  # ATOM_P1_DSPARK_AUX_NEXT: the last layer's deferred tap
+        if (
+            self._p1_aux_last is not None
+        ):  # ATOM_P1_DSPARK_AUX_NEXT: the last layer's deferred tap
             p1_aux_capture_op(residual, self._p1_aux_last)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
@@ -1307,9 +1459,7 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
             atom_config.max_num_batched_tokens,
         )
         if envs.ATOM_M3_SP_DUMP:
-            sp_prefill.install_dump_hooks(
-                self, self.model, envs.ATOM_M3_SP_DUMP_LAYERS
-            )
+            sp_prefill.install_dump_hooks(self, self.model, envs.ATOM_M3_SP_DUMP_LAYERS)
         # Set by a VL model with a vision tower: its compiled MiniMaxM3Model is
         # captured once, so it must always see inputs_embeds -- a text-only
         # capture would replay without them and drop the image embeddings.

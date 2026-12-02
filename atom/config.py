@@ -2779,10 +2779,33 @@ class Config:
         if self.moe_backend != "mega" or self.sequence_parallel_size > 1:
             return
         if not self.enable_expert_parallel:
-            raise ValueError(
-                "moe_backend='mega' requires expert parallelism; pass "
-                "--enable-expert-parallel, or --sequence-parallel-size for SP MegaMoE."
-            )
+            # Pure TP runs the same kernel in its TP mode.
+            if (
+                self.tensor_parallel_size < 2
+                or self.pipeline_parallel_size > 1
+                or self.parallel_config.data_parallel_size > 1
+                or self.prefill_context_parallel_size > 1
+            ):
+                raise ValueError(
+                    "moe_backend='mega' without expert parallelism or "
+                    "--sequence-parallel-size needs TP >= 2 without PP, DP or PCP"
+                )
+            # One persistent MegaMoeTP runtime and route scratch serve every
+            # step, one at a time: TBO would run two micro-batches on them.
+            if self.enable_tbo or self.enable_tbo_decode:
+                raise ValueError(
+                    "moe_backend='mega' on pure TP does not support TBO "
+                    "(--enable-tbo / --enable-tbo-decode)"
+                )
+            # The shuffled MXFP8 shared-expert copies are derived once, at
+            # load: a sleep would not release them, a weight sync would leave
+            # them stale.
+            if self.weight_sync_runner:
+                raise ValueError(
+                    "moe_backend='mega' on pure TP does not support a runner "
+                    "that sleeps or syncs weights (AsyncLLMEngine)"
+                )
+            return
         if self.moe_all2all_backend == "rccl":
             raise ValueError(
                 "moe_backend='mega' owns its MoRI transport and cannot use the "

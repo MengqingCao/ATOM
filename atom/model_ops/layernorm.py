@@ -1041,8 +1041,12 @@ class GemmaRMSNorm(nn.Module):
 # (residual out matches AITER's up to fp32 summation order: ~1 element in 1e8 differs by 1 bf16 ulp), the norm's
 # fp32 square-sum order differs (<= 1 bf16 ulp at ties).
 # Graph captures entered under ``ak_ar_norm_capture()`` read the peers' inputs in place; other calls stage them.
-AK_AR_NORM_MAX_ROWS = 512  # decode rows (k7 8 x 64 requests); larger steps keep AITER's op
-AK_AR_NORM_STAGED_MAX_ROWS = 320  # unregistered calls above here would take the coded stream: AITER's op instead
+AK_AR_NORM_MAX_ROWS = (
+    512  # decode rows (k7 8 x 64 requests); larger steps keep AITER's op
+)
+AK_AR_NORM_STAGED_MAX_ROWS = (
+    320  # unregistered calls above here would take the coded stream: AITER's op instead
+)
 
 
 class _AkArNorm:
@@ -1064,16 +1068,22 @@ def _ak_ar_norm_comm():
     from aiter.dist.parallel_state import get_tp_group
 
     try:
-        from amd_kernels.norm.gemma_add_rmsnorm_h6144 import allreduce_add_rmsnorm as arn
+        from amd_kernels.norm.gemma_add_rmsnorm_h6144 import (
+            allreduce_add_rmsnorm as arn,
+        )
     except ImportError as e:
-        raise ImportError("ATOM_MINIMAX_AK_AR_NORM=1 needs inferact/amd-kernels on PYTHONPATH") from e
+        raise ImportError(
+            "ATOM_MINIMAX_AK_AR_NORM=1 needs inferact/amd-kernels on PYTHONPATH"
+        ) from e
     import torch.distributed as dist
 
     tp = get_tp_group()
     # the ranks that exist (simulated TP reports more): the communicator maps one buffer per real rank
     why = arn.unsupported_reason(dist.get_world_size(tp.cpu_group))
     if why is not None:
-        logging.getLogger("atom").warning("ATOM_MINIMAX_AK_AR_NORM: keeping AITER's op: %s", why)
+        logging.getLogger("atom").warning(
+            "ATOM_MINIMAX_AK_AR_NORM: keeping AITER's op: %s", why
+        )
         return None
     dev = torch.device("cuda", torch.cuda.current_device())
     comm = arn.staged_comm(tp.rank_in_group, tp.cpu_group, dev)
@@ -1102,8 +1112,10 @@ def _ak_ar_norm_comm():
         if gc_was_on:
             gc.enable()
     _AkArNorm.comm = comm
-    logging.getLogger("atom").info("ATOM_MINIMAX_AK_AR_NORM: amd-kernels staged AR + Gemma norm, rows <= %d",
-                                   AK_AR_NORM_MAX_ROWS)
+    logging.getLogger("atom").info(
+        "ATOM_MINIMAX_AK_AR_NORM: amd-kernels staged AR + Gemma norm, rows <= %d",
+        AK_AR_NORM_MAX_ROWS,
+    )
     return comm
 
 
@@ -1125,7 +1137,11 @@ def ak_ar_norm_capture():
 
 def _ak_ar_norm_takes(comm, x: torch.Tensor, residual: torch.Tensor) -> bool:
     rows = x.shape[0]
-    if comm is None or not 0 < rows <= AK_AR_NORM_MAX_ROWS or not comm.accepts(x, residual):
+    if (
+        comm is None
+        or not 0 < rows <= AK_AR_NORM_MAX_ROWS
+        or not comm.accepts(x, residual)
+    ):
         return False
     from atom.utils.forward_context import get_forward_context
 
@@ -1134,8 +1150,11 @@ def _ak_ar_norm_takes(comm, x: torch.Tensor, residual: torch.Tensor) -> bool:
             return False  # micro-batches may overlap on two streams: one communicator per stream
     except AssertionError:
         pass
-    registered = (comm._inplace is not None and comm._inplace.capturing
-                  and torch.cuda.is_current_stream_capturing())
+    registered = (
+        comm._inplace is not None
+        and comm._inplace.capturing
+        and torch.cuda.is_current_stream_capturing()
+    )
     return registered or rows <= AK_AR_NORM_STAGED_MAX_ROWS
 
 
@@ -1143,9 +1162,15 @@ def ak_allreduce_gemma_rms_norm(
     x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
     comm = _ak_ar_norm_comm()
-    if _ak_ar_norm_takes(comm, x, residual) and weight.dtype == torch.bfloat16 and weight.is_contiguous():
+    if (
+        _ak_ar_norm_takes(comm, x, residual)
+        and weight.dtype == torch.bfloat16
+        and weight.is_contiguous()
+    ):
         return comm.ar_add_rmsnorm(x, residual, weight, eps)
-    return tensor_model_parallel_fused_allreduce_rmsnorm(x, residual, weight, eps, gemma_norm=True)
+    return tensor_model_parallel_fused_allreduce_rmsnorm(
+        x, residual, weight, eps, gemma_norm=True
+    )
 
 
 def _ak_allreduce_gemma_rms_norm_fake(
@@ -1173,9 +1198,18 @@ AK_B16_MAX_ROWS = 2048  # Bf16ArNormComm's largest row count
 
 def _ak_b16_takes(b16, x: torch.Tensor, residual: torch.Tensor) -> bool:
     rows = x.shape[0]
-    if not 0 < rows <= AK_B16_MAX_ROWS or x.dtype != torch.bfloat16 or not x.is_contiguous():
+    if (
+        not 0 < rows <= AK_B16_MAX_ROWS
+        or x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+    ):
         return False
-    if residual.shape != x.shape or residual.dtype != x.dtype or residual.stride(1) != 1 or residual.stride(0) % 8:
+    if (
+        residual.shape != x.shape
+        or residual.dtype != x.dtype
+        or residual.stride(1) != 1
+        or residual.stride(0) % 8
+    ):
         return False
     from atom.utils.forward_context import get_forward_context
 
@@ -1203,14 +1237,21 @@ def ak_ar_norm_qkv_codes(
         m = x.shape[0]
         if p1_front.take(m) and _ak_b16_takes(b16, x, residual):
             comm = _AkArNorm.comm
-            if (p1_front.L4_PULLQ and p1_front.L4_PULLQ_ROWS[0] <= m <= p1_front.L4_PULLQ_ROWS[1]
-                    and comm._registered(x)):
+            if (
+                p1_front.L4_PULLQ
+                and p1_front.L4_PULLQ_ROWS[0] <= m <= p1_front.L4_PULLQ_ROWS[1]
+                and comm._registered(x)
+            ):
                 # p1/L4-comm: the staged pull exchange (AR1's) + chain Y's emit, bit-identical outputs
                 from l4c_y.pullq import pullq_call
 
-                codes, scales, res = pullq_call(comm, x, residual, weight, eps, p1_front.tile_rows(m))
+                codes, scales, res = pullq_call(
+                    comm, x, residual, weight, eps, p1_front.tile_rows(m)
+                )
             else:
-                codes, scales, res = b16.ar_add_rmsnorm_mxfp8(x, residual, weight, eps, p1_front.tile_rows(m), False)
+                codes, scales, res = b16.ar_add_rmsnorm_mxfp8(
+                    x, residual, weight, eps, p1_front.tile_rows(m), False
+                )
             p1_front.park_codes(m, codes, scales)
             return torch.empty_like(x), res
     return ak_allreduce_gemma_rms_norm(x, residual, weight, eps)
@@ -1247,9 +1288,11 @@ def fused_allreduce_gemma_rms_norm(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
     norm: GemmaRMSNorm,
+    reduced: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """MiniMax-M3 helper for delayed TP all-reduce followed by Gemma RMSNorm."""
-    if get_tensor_model_parallel_world_size() > 1:
+    """MiniMax-M3 helper for delayed TP all-reduce followed by Gemma RMSNorm
+    (``reduced``: already all-reduced, so only add + norm)."""
+    if get_tensor_model_parallel_world_size() > 1 and not reduced:
         if envs.ATOM_MINIMAX_AK_AR_NORM:
             return ak_allreduce_gemma_rms_norm_op(
                 hidden_states.contiguous(), residual, norm.weight, norm.variance_epsilon
@@ -1268,9 +1311,11 @@ def fused_allreduce_gemma_rms_norm_quant(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
     norm: GemmaRMSNorm,
+    reduced: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """MiniMax-M3 helper for AR + Gemma RMSNorm + per-token FP8 quant."""
-    if get_tensor_model_parallel_world_size() > 1:
+    """MiniMax-M3 helper for AR + Gemma RMSNorm + per-token FP8 quant
+    (``reduced``: already all-reduced, so only add + norm + quant)."""
+    if get_tensor_model_parallel_world_size() > 1 and not reduced:
         out_fp8, residual_out, scale_out = (
             tensor_model_parallel_fused_allreduce_rmsnorm_quant(
                 hidden_states.contiguous(),

@@ -22,6 +22,7 @@ Currently registered:
   - torch.ops.aiter.maybe_dual_stream_forward  — V2/V3.2/V4 MoE (summed)
   - torch.ops.aiter.maybe_dual_stream_split_forward — K3 MoE (routed/shared unsummed)
   - torch.ops.aiter.indexer_score_topk         — V4 sparse indexer
+  - torch.ops.aiter.tp_mega_moe_forward       — TP MegaMoE MoE block
 """
 
 import torch
@@ -226,6 +227,35 @@ direct_register_custom_op(
     # in, so functionalization stays unaware and skips defensive clones.
     mutates_args=(),
     fake_impl=_indexer_score_topk_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+# ---------------------------------------------------------------------------
+# TP MegaMoE (`--moe-backend mega` on pure TP)
+# ---------------------------------------------------------------------------
+#
+# Every step, one launch runs the routed experts, the shared expert and the
+# all-reduce. The op keeps AITER's runtime (and its per-step host checks) out
+# of the compiled graph: the MoE block runs inside it, eagerly (or while a
+# graph bucket records), with the real row count.
+#
+# Caller contract (the module looked up by `layer_name`):
+#   `tp_mega_forward(hidden_states) -> Tensor` (all-reduced)
+
+
+def tp_mega_moe_forward(hidden_states: torch.Tensor, layer_name: str) -> torch.Tensor:
+    self = get_current_atom_config().compilation_config.static_forward_context[
+        layer_name
+    ]
+    return self.tp_mega_forward(hidden_states)
+
+
+tp_mega_moe_forward_op = direct_register_custom_op(
+    op_name="tp_mega_moe_forward",
+    op_func=tp_mega_moe_forward,
+    mutates_args=(),
+    fake_impl=lambda hidden_states, layer_name: torch.empty_like(hidden_states),
     tags=(torch.Tag.needs_fixed_stride_order,),
 )
 
